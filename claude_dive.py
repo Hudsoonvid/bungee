@@ -8,12 +8,19 @@ Built to go easy on usage:
   - a step cap per task and a running cost readout
   - no mic always listening: use macOS dictation (press fn twice) at the prompt
 
+A Sonnet 5.5 watcher keeps an eye on the Haiku driver. Every few steps (and when
+Haiku says it's done) it looks at the screen and what Haiku is about to do. If all is
+fine it says nothing. If Haiku is stuck or off track, it blocks that batch and tells
+Haiku what to do instead; if Haiku is about to do something risky you didn't ask for,
+it stops the task.
+
 Safety: slam the mouse into any screen corner to stop it instantly (pyautogui
 failsafe), or hit ctrl+c in the terminal.
 """
 import argparse
 import base64
 import io
+import json
 import os
 import subprocess
 import sys
@@ -30,6 +37,28 @@ PRICES = {
     "claude-sonnet-5-5": (2.00, 10.00),
     "claude-opus-5-5": (4.00, 20.00),
 }
+WATCH_SYSTEM = """You supervise a cheaper AI agent that is operating a Mac for the user.
+You get the user's task, the agent's recent actions, the actions it is about to run
+(if any), and a screenshot of the screen right now.
+Answer "ok" whenever the agent is reasonably on track. That should be most of the time:
+don't nitpick style or small inefficiencies.
+Answer "fix" with one short, concrete instruction when it is stuck, looping, working in
+the wrong app or window, misreading the screen, about to click the wrong thing, or
+claiming it's done when the screen shows it isn't.
+Answer "stop" only when its next actions would do something risky the task did not ask
+for: sending messages or emails, buying things, deleting files, entering passwords or
+payment details, changing system settings."""
+
+WATCH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string", "enum": ["ok", "fix", "stop"]},
+        "note": {"type": "string"},
+    },
+    "required": ["status", "note"],
+    "additionalProperties": False,
+}
+
 MAX_EDGE = 1280  # long edge of what Claude sees; lower = cheaper, higher = more accurate
 
 SYSTEM = """You control a macOS computer through the computer tools.
@@ -187,22 +216,59 @@ class Mac:
 
 
 class Meter:
-    def __init__(self, model):
-        self.pin, self.pout = PRICES.get(model, PRICES["claude-opus-5-5"])
+    def __init__(self):
         self.total = 0.0
 
-    def add(self, u) -> float:
+    def add(self, model, u) -> float:
+        pin, pout = PRICES.get(model, PRICES["claude-opus-5-5"])
         cr = getattr(u, "cache_read_input_tokens", 0) or 0
         cw = getattr(u, "cache_creation_input_tokens", 0) or 0
-        cost = (u.input_tokens * self.pin + cr * self.pin * 0.1 + cw * self.pin * 1.25
-                + u.output_tokens * self.pout) / 1e6
+        cost = (u.input_tokens * pin + cr * pin * 0.1 + cw * pin * 1.25
+                + u.output_tokens * pout) / 1e6
         self.total += cost
         return cost
 
 
-def do_task(client, mac, meter, args, task):
+def describe(b) -> str:
+    return f"{b.name} {json.dumps(b.input)}" if b.input else b.name
+
+
+class Watcher:
+    """Sonnet looks over Haiku's shoulder. Each check is one stateless call with a fresh
+    screenshot, so it costs the same on step 3 as on step 30."""
+
+    def __init__(self, client, mac, meter, model):
+        self.client, self.mac, self.meter, self.model = client, mac, meter, model
+
+    def check(self, task: str, log: list[str], planned: list[str], why: str):
+        text = (f"Task: {task}\n\nWhy you're checking: {why}\n\n"
+                "Recent actions:\n" + ("\n".join(log[-30:]) or "(none yet)") +
+                "\n\nAbout to run:\n" + ("\n".join(planned) or "(nothing, the agent says it's done)"))
+        resp = self.client.beta.messages.create(
+            model=self.model,
+            max_tokens=2000,
+            system=WATCH_SYSTEM,
+            output_config={"effort": "low",
+                           "format": {"type": "json_schema", "schema": WATCH_SCHEMA}},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",  # if Sonnet declines, the API retries on a fallback model
+            messages=[{"role": "user", "content": [self.mac.jpeg(self.mac.grab()),
+                                                   {"type": "text", "text": text}]}],
+        )
+        self.meter.add(getattr(resp, "model", self.model), resp.usage)
+        if resp.stop_reason == "refusal":
+            return "ok", ""
+        texts = [b.text for b in resp.content if b.type == "text"]
+        try:
+            v = json.loads(texts[-1])
+            return v["status"], v["note"].strip()
+        except (IndexError, ValueError, KeyError):
+            return "ok", ""  # can't read the verdict: don't block Haiku over it
+
+
+def do_task(client, mac, meter, watcher, args, task):
     messages = [{"role": "user", "content": task}]
-    task_cost = 0.0
+    start_total, log, done_checks, last_failed = meter.total, [], 0, False
     for step in range(1, args.max_steps + 1):
         resp = client.messages.create(
             model=args.model,
@@ -213,42 +279,71 @@ def do_task(client, mac, meter, args, task):
             cache_control={"type": "ephemeral"},  # cache the whole history each step
             messages=messages,
         )
-        task_cost += meter.add(resp.usage)
+        meter.add(args.model, resp.usage)
         if resp.stop_reason == "refusal":
             print("  claude declined this one.")
             break
         messages.append({"role": "assistant", "content": resp.content})
-
-        results, failed = [], False
         for b in resp.content:
             if b.type == "text" and b.text.strip():
                 print(f"  claude: {b.text.strip()}")
-            if b.type != "tool_use":
-                continue
+        calls = [b for b in resp.content if b.type == "tool_use"]
+
+        # Haiku thinks it's finished: let the watcher confirm on the real screen
+        if resp.stop_reason != "tool_use" or not calls:
+            if watcher and done_checks < 2:
+                done_checks += 1
+                status, note = watcher.check(task, log, [], "the agent says the task is done")
+                if status == "fix":
+                    print(f"  watcher: not done yet. {note}")
+                    messages.append({"role": "user", "content": f"Supervisor: the task isn't done yet. {note}"})
+                    continue
+            break
+
+        # look before a batch runs: every few steps, and after anything failed
+        verdict = ("ok", "")
+        if watcher and (step % args.watch_every == 1 or args.watch_every == 1 or last_failed):
+            verdict = watcher.check(task, log, [describe(b) for b in calls],
+                                    "the last action failed" if last_failed else "routine check")
+        if verdict[0] == "stop":
+            print(f"  watcher stopped the task: {verdict[1]}")
+            break
+        if verdict[0] == "fix":
+            print(f"  watcher: {verdict[1]}")
+
+        results, failed = [], False
+        for b in calls:
             ts = getattr(b, "toolset_name", None) or "computer"
+            if verdict[0] == "fix":
+                results.append({"type": "tool_result", "tool_use_id": b.id, "toolset_name": ts,
+                                "is_error": True,
+                                "content": f"Not executed. Blocked by your supervisor: {verdict[1]}"})
+                continue
             if failed:
                 results.append({"type": "tool_result", "tool_use_id": b.id, "toolset_name": ts,
                                 "is_error": True,
                                 "content": "Not executed: an earlier action in this turn failed."})
                 continue
-            print(f"  [{step}] {b.name} {b.input if b.input else ''}")
+            print(f"  [{step}] {describe(b)}")
             try:
                 content = mac.run(b.name, dict(b.input or {}))
                 results.append({"type": "tool_result", "tool_use_id": b.id, "toolset_name": ts,
                                 "content": content})
+                log.append(f"{step}. {describe(b)}")
             except pyautogui.FailSafeException:
                 raise
             except Exception as e:  # report it to Claude and skip the rest of the batch
                 failed = True
+                log.append(f"{step}. {describe(b)} -> FAILED: {e}")
                 results.append({"type": "tool_result", "tool_use_id": b.id, "toolset_name": ts,
                                 "is_error": True, "content": f"{type(e).__name__}: {e}"})
-
-        if resp.stop_reason != "tool_use" or not results:
-            break
+        if verdict[0] == "fix":
+            log.append(f"{step}. (supervisor blocked: {verdict[1]})")
+        last_failed = failed
         messages.append({"role": "user", "content": results})
     else:
         print(f"  hit the {args.max_steps}-step cap, stopping (raise it with --max-steps).")
-    print(f"  cost ${task_cost:.4f} · session ${meter.total:.4f}")
+    print(f"  cost ${meter.total - start_total:.4f} · session ${meter.total:.4f}")
 
 
 def main():
@@ -258,6 +353,11 @@ def main():
                     help="claude-haiku-5-5 (cheapest, default), claude-sonnet-5-5, claude-opus-5-5")
     ap.add_argument("--effort", default="low", choices=["low", "medium", "high", "xhigh", "max"])
     ap.add_argument("--max-steps", type=int, default=25)
+    ap.add_argument("--watcher", default="claude-sonnet-5-5",
+                    help="model that supervises the driver")
+    ap.add_argument("--watch-every", type=int, default=4,
+                    help="check every N steps (1 = every step, safest but pricier)")
+    ap.add_argument("--no-watch", action="store_true", help="turn the watcher off")
     args = ap.parse_args()
 
     if sys.platform != "darwin":
@@ -265,12 +365,14 @@ def main():
     pyautogui.FAILSAFE = True
     pyautogui.PAUSE = 0.02
     client = anthropic.Anthropic()
-    mac, meter = Mac(), Meter(args.model)
+    mac, meter = Mac(), Meter()
+    watcher = None if args.no_watch else Watcher(client, mac, meter, args.watcher)
 
     if args.task:
-        do_task(client, mac, meter, args, " ".join(args.task))
+        do_task(client, mac, meter, watcher, args, " ".join(args.task))
         return
-    print(f"claude dive · {args.model} · effort {args.effort}")
+    w = "off" if args.no_watch else f"{args.watcher} every {args.watch_every} steps"
+    print(f"claude dive · {args.model} · effort {args.effort} · watcher {w}")
     print("type a task (or press fn twice to dictate). empty line or ctrl+c quits.")
     print("panic button: shove the mouse into a screen corner.\n")
     while True:
@@ -281,7 +383,7 @@ def main():
         if not task:
             break
         try:
-            do_task(client, mac, meter, args, task)
+            do_task(client, mac, meter, watcher, args, task)
         except pyautogui.FailSafeException:
             print("  stopped (mouse hit a corner).")
         except KeyboardInterrupt:
