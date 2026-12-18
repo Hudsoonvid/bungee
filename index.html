@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Claude Skydive</title>
+<style>
+  html,body{margin:0;height:100%;background:#1f1e1d;overflow:hidden;font-family:system-ui,sans-serif;color:#f5f0e8;touch-action:none}
+  canvas{display:block;margin:0 auto;height:100vh;max-width:100vw;aspect-ratio:9/16}
+  #ui{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;pointer-events:none}
+  #ui.hide{display:none}
+  h1{margin:0 0 .3em;color:#d97757;font-size:2.4em}
+  p{margin:.3em;opacity:.85}
+  button{pointer-events:auto;margin-top:1em;padding:.7em 2em;border:0;border-radius:99px;background:#d97757;color:#fff;font-size:1.1em;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="c" width="360" height="640"></canvas>
+<div id="ui">
+  <h1>Claude Skydive</h1>
+  <p>steer with ← → / A D or drag</p>
+  <p>grab tokens, dodge clouds &amp; planes</p>
+  <p>SPACE / tap to pop the chute, land on the pad</p>
+  <p id="msg"></p>
+  <button id="go">jump</button>
+</div>
+<script>
+const c = document.getElementById('c'), x = c.getContext('2d');
+const W = 360, H = 640, ui = document.getElementById('ui'), msg = document.getElementById('msg');
+const ORANGE = '#d97757', CREAM = '#f5f0e8';
+const ALT0 = 4000;                       // start altitude (m)
+let s, keys = {}, touchX = null, last = 0, running = false;
+let best = +localStorage.getItem('claudeSkydiveBest') || 0;
+
+function reset() {
+  s = { px: W/2, vx: 0, alt: ALT0, vy: 55, chute: false, hp: 3, tokens: 0, objs: [], t: 0, padX: 60 + Math.random()*(W-120), hit: 0 };
+}
+
+function spawn() {
+  const r = Math.random();
+  const type = r < .45 ? 'token' : r < .8 ? 'cloud' : 'plane';
+  s.objs.push({ type, x: Math.random()*W, y: H + 30, vx: type === 'plane' ? (Math.random() < .5 ? -90 : 90) : 0 });
+}
+
+function update(dt) {
+  s.t += dt;
+  // steering
+  let dir = (keys.ArrowLeft || keys.a ? -1 : 0) + (keys.ArrowRight || keys.d ? 1 : 0);
+  if (touchX !== null) dir = Math.max(-1, Math.min(1, (touchX - s.px) / 40));
+  s.vx += (dir * 260 - s.vx) * Math.min(1, dt * 6);
+  s.px = Math.max(16, Math.min(W - 16, s.px + s.vx * dt));
+  // falling: freefall ~55 m/s, chute ~6 m/s
+  const target = s.chute ? 6 : 55;
+  s.vy += (target - s.vy) * Math.min(1, dt * (s.chute ? 2.5 : .8));
+  s.alt -= s.vy * dt;
+  const scroll = s.vy * 4 * dt;          // pixels the world moves up
+  // objects only exist above 300 m
+  if (s.alt > 300 && Math.random() < dt * (s.chute ? .4 : 2.2)) spawn();
+  for (const o of s.objs) {
+    o.y -= scroll; o.x += o.vx * dt;
+    if (o.dead) continue;
+    const dx = o.x - s.px, dy = o.y - 220, rad = o.type === 'token' ? 18 : o.type === 'cloud' ? 26 : 22;
+    if (dx*dx + dy*dy < rad*rad) {
+      o.dead = true;
+      if (o.type === 'token') s.tokens++;
+      else { s.hp--; s.hit = .4; if (s.hp <= 0) return end('ouch. too many hits 💥'); }
+    }
+  }
+  s.objs = s.objs.filter(o => o.y > -60 && !o.dead && o.x > -80 && o.x < W + 80);
+  s.hit = Math.max(0, s.hit - dt);
+  if (s.alt <= 0) {
+    if (!s.chute) return end('forgot the chute 💀');
+    if (s.vy > 9) return end('hard landing, chute opened too late');
+    const off = Math.abs(s.px - s.padX);
+    const landing = Math.max(0, 500 - off * 6);
+    const score = Math.round(landing + s.tokens * 50 + s.hp * 100);
+    if (score > best) { best = score; localStorage.setItem('claudeSkydiveBest', best); }
+    end(`landed ${off < 30 ? 'on the pad ✨' : Math.round(off) + 'px off'} · score ${score}`);
+  }
+}
+
+function draw() {
+  // sky gets lighter as you fall
+  const k = 1 - Math.max(0, s.alt) / ALT0;
+  const g = x.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, `hsl(25,30%,${12 + k*25}%)`); g.addColorStop(1, `hsl(30,40%,${20 + k*45}%)`);
+  x.fillStyle = g; x.fillRect(0, 0, W, H);
+  // ground + pad appear under 300 m
+  if (s.alt < 300) {
+    const gy = 220 + s.alt * 4 + 14;
+    x.fillStyle = '#5b6b3a'; x.fillRect(0, gy, W, H);
+    x.fillStyle = ORANGE; x.fillRect(s.padX - 30, gy - 4, 60, 8);
+  }
+  for (const o of s.objs) {
+    if (o.type === 'token') { x.fillStyle = ORANGE; spark(o.x, o.y, 9, s.t * 2); }
+    else if (o.type === 'cloud') { x.fillStyle = 'rgba(245,240,232,.85)'; blob(o.x, o.y); }
+    else { x.fillStyle = '#9aa'; x.fillRect(o.x - 22, o.y - 4, 44, 8); x.fillRect(o.x - 4, o.y - 14, 8, 28); }
+  }
+  // player: the Claude spark
+  if (s.chute) {
+    x.fillStyle = ORANGE; x.beginPath(); x.arc(s.px, 175, 34, Math.PI, 0); x.fill();
+    x.strokeStyle = CREAM; x.beginPath(); x.moveTo(s.px - 34, 175); x.lineTo(s.px, 212); x.lineTo(s.px + 34, 175); x.stroke();
+  }
+  x.fillStyle = s.hit > 0 && (s.t * 20 | 0) % 2 ? '#fff' : ORANGE;
+  spark(s.px, 220, 14, s.chute ? 0 : s.vx * .004);
+  // hud
+  x.fillStyle = CREAM; x.font = '16px system-ui';
+  x.fillText(`${Math.max(0, s.alt | 0)} m`, 12, 24);
+  x.fillText(`tokens ${s.tokens}`, 12, 46);
+  x.fillText('♥'.repeat(s.hp), W - 60, 24);
+  if (!s.chute && s.alt < 900) { x.fillStyle = ORANGE; x.fillText('POP THE CHUTE', W/2 - 62, 90); }
+}
+
+function spark(cx, cy, r, rot) {          // 8-point starburst
+  x.beginPath();
+  for (let i = 0; i < 16; i++) {
+    const a = rot + i * Math.PI / 8, rr = i % 2 ? r * .35 : r;
+    x.lineTo(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr);
+  }
+  x.fill();
+}
+function blob(cx, cy) {
+  x.beginPath(); x.arc(cx - 14, cy, 14, 0, 7); x.arc(cx + 14, cy, 14, 0, 7); x.arc(cx, cy - 8, 17, 0, 7); x.fill();
+}
+
+function loop(now) {
+  if (!running) return;
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  update(dt); if (running) draw();
+  requestAnimationFrame(loop);
+}
+function start() { reset(); ui.classList.add('hide'); running = true; last = performance.now(); requestAnimationFrame(loop); }
+function end(text) { running = false; draw(); msg.textContent = `${text} · best ${best}`; document.getElementById('go').textContent = 'again'; ui.classList.remove('hide'); }
+function chute() { if (running && !s.chute) s.chute = true; }
+
+document.getElementById('go').onclick = start;
+addEventListener('keydown', e => { keys[e.key] = true; if (e.key === ' ') { e.preventDefault(); running ? chute() : start(); } });
+addEventListener('keyup', e => keys[e.key] = false);
+const toCanvas = e => (e.clientX - c.getBoundingClientRect().left) * W / c.getBoundingClientRect().width;
+let downAt = 0;
+c.addEventListener('pointerdown', e => { touchX = toCanvas(e); downAt = performance.now(); });
+c.addEventListener('pointermove', e => { if (touchX !== null) touchX = toCanvas(e); });
+c.addEventListener('pointerup', () => { if (performance.now() - downAt < 180) chute(); touchX = null; });
+// pause when tab hidden so it doesn't burn battery
+document.addEventListener('visibilitychange', () => { if (document.hidden && running) { running = false; msg.textContent = 'paused'; document.getElementById('go').textContent = 'resume'; document.getElementById('go').onclick = () => { ui.classList.add('hide'); running = true; last = performance.now(); requestAnimationFrame(loop); document.getElementById('go').onclick = start; }; ui.classList.remove('hide'); } });
+reset(); draw();
+</script>
+</body>
+</html>
